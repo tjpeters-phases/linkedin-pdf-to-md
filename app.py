@@ -8,35 +8,22 @@ from __future__ import annotations
 
 import io
 import tempfile
+import zipfile
 from pathlib import Path
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, render_template, request, send_file
 
 from linkedin_parser import extract_pdf_blocks, parse_linkedin_sections
 from markdown_writer import build_markdown
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50 MB limit
+app.config["MAX_CONTENT_LENGTH"] = 200 * 1024 * 1024  # 200 MB for batch uploads
 
 
-@app.route("/")
-def index():
-    return render_template("index.html")
-
-
-@app.route("/convert", methods=["POST"])
-def convert():
-    if "pdf" not in request.files:
-        return jsonify({"error": "No file attached."}), 400
-
-    file = request.files["pdf"]
-
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        return jsonify({"error": "Please attach a PDF file."}), 400
-
+def _convert_one(file) -> dict:
+    """Convert a single uploaded PDF file. Returns a result dict."""
     filename = Path(file.filename).stem
 
-    # Save to a temp file (PyMuPDF needs a real path or bytes)
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
         file.save(tmp.name)
         tmp_path = Path(tmp.name)
@@ -45,12 +32,17 @@ def convert():
         blocks_data = extract_pdf_blocks(tmp_path)
 
         if not blocks_data["raw_text"].strip():
-            return jsonify({
-                "error": (
-                    "No text could be extracted from this PDF. "
-                    "It may be a scanned image. Try running ocrmypdf on it first."
-                )
-            }), 422
+            return {
+                "filename": filename + ".md",
+                "original": file.filename,
+                "status": "failed",
+                "error": "No text extracted — may be a scanned PDF.",
+                "markdown": "",
+                "name": filename,
+                "headline": "",
+                "sections": [],
+                "page_count": 0,
+            }
 
         profile = parse_linkedin_sections(blocks_data["raw_text"], blocks_data)
 
@@ -63,7 +55,7 @@ def convert():
         elif section_count >= 1 or has_name:
             status = "partial"
         else:
-            status = "no_sections"
+            status = "failed"
 
         if not profile.get("name"):
             profile["name"] = filename
@@ -75,21 +67,73 @@ def convert():
         }
         markdown = build_markdown(profile, args_meta)
 
-        return jsonify({
-            "markdown": markdown,
+        return {
             "filename": filename + ".md",
+            "original": file.filename,
             "status": status,
+            "error": "",
+            "markdown": markdown,
+            "name": profile.get("name", filename),
+            "headline": profile.get("headline", ""),
             "sections": sections_found,
             "page_count": blocks_data["page_count"],
-            "name": profile.get("name", ""),
-            "headline": profile.get("headline", ""),
-        })
+        }
 
     except Exception as exc:
-        return jsonify({"error": f"Conversion failed: {type(exc).__name__}: {exc}"}), 500
+        return {
+            "filename": filename + ".md",
+            "original": file.filename,
+            "status": "failed",
+            "error": f"{type(exc).__name__}: {exc}",
+            "markdown": "",
+            "name": filename,
+            "headline": "",
+            "sections": [],
+            "page_count": 0,
+        }
 
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+@app.route("/convert", methods=["POST"])
+def convert():
+    files = request.files.getlist("pdfs")
+    if not files or all(f.filename == "" for f in files):
+        return jsonify({"error": "No files attached."}), 400
+
+    pdf_files = [f for f in files if f.filename.lower().endswith(".pdf")]
+    if not pdf_files:
+        return jsonify({"error": "Please attach PDF files only."}), 400
+
+    results = [_convert_one(f) for f in pdf_files]
+    return jsonify({"results": results})
+
+
+@app.route("/download-zip", methods=["POST"])
+def download_zip():
+    """Receive {files: [{filename, markdown}]} and return a ZIP."""
+    data = request.get_json()
+    if not data or "files" not in data:
+        return jsonify({"error": "No files provided."}), 400
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for item in data["files"]:
+            zf.writestr(item["filename"], item["markdown"])
+    buf.seek(0)
+
+    return send_file(
+        buf,
+        mimetype="application/zip",
+        as_attachment=True,
+        download_name="linkedin-profiles.zip",
+    )
 
 
 if __name__ == "__main__":
